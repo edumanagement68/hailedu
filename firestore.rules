@@ -108,6 +108,33 @@ service cloud.firestore {
       allow read, write: if isOwner();
     }
 
+    match /activeSessions/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list: if isOwner();
+      allow create, update: if signedIn() &&
+        request.auth.uid == uid &&
+        request.resource.data.keys().hasOnly([
+          "uid",
+          "email",
+          "deviceId",
+          "sessionId",
+          "userAgent",
+          "startedAt",
+          "lastSeenAt"
+        ]) &&
+        request.resource.data.keys().hasAll([
+          "uid",
+          "email",
+          "deviceId",
+          "sessionId",
+          "startedAt",
+          "lastSeenAt"
+        ]) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.email == request.auth.token.email;
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
     match /centers/{centerId}/classes/{classId} {
       allow read: if canUseApp();
       allow create, delete: if isOwner();

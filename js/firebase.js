@@ -23,10 +23,73 @@ function emailDocId(email) {
   return (email || "").toLowerCase().replace(/[^a-z0-9]/g, "_");
 }
 
+async function commitClassesSnapshot(uid, classes) {
+  const col = userCol(uid, "classes");
+  const existing = await col.get();
+  const newIds = new Set((classes || []).map(c => c.id));
+  const batch = window.db.batch();
+
+  existing.docs.forEach(d => {
+    if (!newIds.has(d.id)) batch.delete(col.doc(d.id));
+  });
+  (classes || []).forEach((cls, idx) => {
+    batch.set(col.doc(cls.id), { ...cls, order: idx });
+  });
+  await batch.commit();
+}
+
+async function commitDocumentsSnapshot(uid, docs) {
+  const col = userCol(uid, "documents");
+  const existing = await col.get();
+  const newIds = new Set((docs || []).map(d => d.id));
+  const batch = window.db.batch();
+  existing.docs.forEach(d => {
+    if (!newIds.has(d.id)) batch.delete(col.doc(d.id));
+  });
+  (docs || []).forEach((doc, idx) => {
+    batch.set(col.doc(doc.id), { ...doc, order: idx });
+  });
+  await batch.commit();
+}
+
+async function commitPaidSnapshot(uid, classId, year, month, map) {
+  const docId = `${classId}_${year}_${month}`;
+  const cleanMap = {};
+  Object.entries(map || {}).forEach(([k, v]) => { if (v === true) cleanMap[k] = true; });
+  await userCol(uid, "paid").doc(docId).set(cleanMap);
+}
+
+async function commitProfileSnapshot(uid, profile) {
+  await userCol(uid, "settings").doc("profile").set(profile || DEFAULT_PROFILE);
+}
+
+async function commitTimetableSnapshot(uid, entries) {
+  await userCol(uid, "settings").doc("timetable").set({ entries: entries || [] });
+}
+
+async function commitAttendanceStateSnapshot(state) {
+  if (!state || !state.classId || !state.sessionId) throw new Error("Missing attendance state id");
+  const sessionKey = attendanceStateId(state.classId, state.sessionId);
+  await attendanceStatesCol().doc(sessionKey).set({
+    ...(state || {}),
+    sessionKey,
+    updatedAt: state.updatedAt || new Date().toISOString()
+  }, { merge: true });
+}
+
+async function commitAttendanceLogSnapshot(logId, log) {
+  await attendanceLogsCol().doc(logId).set({
+    ...(log || {}),
+    at: (log && log.at) || new Date().toISOString()
+  });
+}
+
 async function loadClassesFromDB(uid) {
   try {
-    const snap = await userCol(uid, "classes").orderBy("order").get();
+    const snap = await withFirestoreTimeout(userCol(uid, "classes").orderBy("order").get(), "Load classes");
     if (snap.empty) {
+      const cachedClasses = loadClasses();
+      if ((snap.metadata && snap.metadata.fromCache) || !isBrowserOnline()) return cachedClasses;
       if (uid && isOwnerEmail(window.auth.currentUser && window.auth.currentUser.email)) {
         const legacySnap = await legacyUserCol(uid, "classes").orderBy("order").get();
         if (!legacySnap.empty) {
@@ -47,11 +110,30 @@ async function loadClassesFromDB(uid) {
     return classes;
   } catch(e) {
     console.warn("Firestore read failed:", e);
-    return [];
+    return loadClasses();
   }
 }
 
 async function saveClassesToDB(uid, classes) {
+  const list = classes || [];
+  saveClasses(list);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("classes", `${uid}:${getCenterId()}`, { uid, classes: list });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitClassesSnapshot(uid, list), "Save classes");
+    removeOfflineMutation("classes", `${uid}:${getCenterId()}`);
+    return { offline: false };
+  } catch(e) {
+    console.warn("Firestore write failed:", e);
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("classes", `${uid}:${getCenterId()}`, { uid, classes: list });
+      return { offline: true };
+    }
+    throw e;
+  }
+
   try {
     const col = userCol(uid, "classes");
 
@@ -85,8 +167,9 @@ async function saveClassesToDB(uid, classes) {
 async function loadPaidFromDB(uid, classId, year, month) {
   try {
     const docId = `${classId}_${year}_${month}`;
-    const doc = await userCol(uid, "paid").doc(docId).get();
+    const doc = await withFirestoreTimeout(userCol(uid, "paid").doc(docId).get(), "Load paid");
     if (doc.exists) return doc.data() || {};
+    if ((doc.metadata && doc.metadata.fromCache) || !isBrowserOnline()) return loadPaid(classId, year, month);
     const localPaid = loadPaid(classId, year, month);
     if (uid && isOwnerEmail(window.auth.currentUser && window.auth.currentUser.email) && Object.keys(localPaid).length > 0) {
       await savePaidToDB(uid, classId, year, month, localPaid);
@@ -95,11 +178,30 @@ async function loadPaidFromDB(uid, classId, year, month) {
     return {};
   } catch(e) {
     console.warn("Paid read failed:", e);
-    return {};
+    return loadPaid(classId, year, month);
   }
 }
 
 async function savePaidToDB(uid, classId, year, month, map) {
+  const next = map || {};
+  savePaid(classId, year, month, next);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("paid", `${uid}:${classId}:${year}:${month}`, { uid, classId, year, month, map: next });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitPaidSnapshot(uid, classId, year, month, next), "Save paid");
+    removeOfflineMutation("paid", `${uid}:${classId}:${year}:${month}`);
+    return { offline: false };
+  } catch(e) {
+    console.warn("savePaidToDB error:", e);
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("paid", `${uid}:${classId}:${year}:${month}`, { uid, classId, year, month, map: next });
+      return { offline: true };
+    }
+    throw e;
+  }
+
   try {
     const docId = `${classId}_${year}_${month}`;
     // Chỉ lưu các id có giá trị true — Firestore không xử lý tốt boolean false
@@ -115,8 +217,9 @@ async function savePaidToDB(uid, classId, year, month, map) {
 
 async function loadProfileFromDB(uid) {
   try {
-    const doc = await userCol(uid, "settings").doc("profile").get();
+    const doc = await withFirestoreTimeout(userCol(uid, "settings").doc("profile").get(), "Load profile");
     if (doc.exists) return { ...DEFAULT_PROFILE, ...doc.data() };
+    if ((doc.metadata && doc.metadata.fromCache) || !isBrowserOnline()) return loadProfile();
     if (uid && isOwnerEmail(window.auth.currentUser && window.auth.currentUser.email)) {
       const legacyDoc = await legacyUserCol(uid, "settings").doc("profile").get();
       if (legacyDoc.exists) {
@@ -133,11 +236,30 @@ async function loadProfileFromDB(uid) {
     return DEFAULT_PROFILE;
   } catch(e) {
     console.warn("Profile read failed:", e);
-    return DEFAULT_PROFILE;
+    return loadProfile();
   }
 }
 
 async function saveProfileToDB(uid, profile) {
+  const next = { ...DEFAULT_PROFILE, ...(profile || {}) };
+  saveProfile(next);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("profile", `${uid}:${getCenterId()}`, { uid, profile: next });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitProfileSnapshot(uid, next), "Save profile");
+    removeOfflineMutation("profile", `${uid}:${getCenterId()}`);
+    return { offline: false };
+  } catch(e) {
+    console.warn("Profile save failed:", e);
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("profile", `${uid}:${getCenterId()}`, { uid, profile: next });
+      return { offline: true };
+    }
+    throw e;
+  }
+
   await userCol(uid, "settings").doc("profile").set(profile);
   saveProfile(profile);
 }
@@ -159,7 +281,379 @@ function savePaid(classId, year, month, map) {
 
 const LS_PROFILE = "diemdanh_profile_v1";
 const LS_DOCUMENTS = "diemdanh_documents_v1";
+const LS_DEVICE_ID = "diemdanh_device_id_v1";
+const LS_LOGIN_SESSION = "diemdanh_login_session_v1";
+const LS_ALLOWED_EMAILS = "diemdanh_allowed_emails_v1";
+const LS_OFFLINE_QUEUE = "diemdanh_offline_queue_v1";
+const LS_ATTENDANCE_STATES = "diemdanh_attendance_states_v1";
+const LS_TIMETABLE_PREFIX = "diemdanh_timetable_v1_";
+const LS_TRASH = "diemdanh_trash_v1";
+const LS_REGISTRATIONS = "diemdanh_registrations_v1";
+const LS_ATTENDANCE_LOGS_PREFIX = "diemdanh_attendance_logs_v1_";
+const SS_LOGIN_ATTEMPT = "diemdanh_login_attempt_v1";
+const ACTIVE_SESSION_STALE_MS = 5 * 60 * 1000;
+const OFFLINE_QUEUE_LIMIT = 300;
 const DEFAULT_PROFILE = { teacherName: "", phone: "", bank: "", account: "", owner: "", qrDataUrl: "", logoDataUrl: "", passcode: "" };
+
+function makeClientId() {
+  if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function getLoginDeviceId() {
+  try {
+    let id = localStorage.getItem(LS_DEVICE_ID);
+    if (!id) {
+      id = makeClientId();
+      localStorage.setItem(LS_DEVICE_ID, id);
+    }
+    return id;
+  } catch {
+    return makeClientId();
+  }
+}
+
+function clearAppLocalStorage(options = {}) {
+  const keepDeviceId = options.keepDeviceId !== false;
+  const keepOfflineQueue = options.keepOfflineQueue !== false;
+  const keepAllowedEmails = options.keepAllowedEmails !== false;
+  let deviceId = "";
+  let offlineQueue = "";
+  let allowedEmails = "";
+  try {
+    if (keepDeviceId) deviceId = localStorage.getItem(LS_DEVICE_ID) || "";
+    if (keepOfflineQueue) offlineQueue = localStorage.getItem(LS_OFFLINE_QUEUE) || "";
+    if (keepAllowedEmails) allowedEmails = localStorage.getItem(LS_ALLOWED_EMAILS) || "";
+    localStorage.clear();
+    if (keepDeviceId && deviceId) localStorage.setItem(LS_DEVICE_ID, deviceId);
+    if (keepOfflineQueue && offlineQueue) localStorage.setItem(LS_OFFLINE_QUEUE, offlineQueue);
+    if (keepAllowedEmails && allowedEmails) localStorage.setItem(LS_ALLOWED_EMAILS, allowedEmails);
+  } catch {}
+}
+
+function markExclusiveLoginAttempt() {
+  try { sessionStorage.setItem(SS_LOGIN_ATTEMPT, "1"); } catch {}
+}
+
+function consumeExclusiveLoginAttempt() {
+  try {
+    const value = sessionStorage.getItem(SS_LOGIN_ATTEMPT) === "1";
+    sessionStorage.removeItem(SS_LOGIN_ATTEMPT);
+    return value;
+  } catch {
+    return false;
+  }
+}
+
+function clearExclusiveLoginAttempt() {
+  try { sessionStorage.removeItem(SS_LOGIN_ATTEMPT); } catch {}
+}
+
+function isBrowserOnline() {
+  return typeof navigator === "undefined" || navigator.onLine !== false;
+}
+
+function withFirestoreTimeout(promise, label = "Firestore request", ms = 8000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${label} timed out`);
+      error.code = "unavailable";
+      reject(error);
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function readJsonStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonStorage(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+}
+
+function cacheAllowedEmail(email) {
+  const lower = (email || "").toLowerCase();
+  if (!lower) return;
+  const allowed = readJsonStorage(LS_ALLOWED_EMAILS, {});
+  allowed[lower] = { email: lower, cachedAt: new Date().toISOString() };
+  writeJsonStorage(LS_ALLOWED_EMAILS, allowed);
+}
+
+function isCachedEmailAllowed(email) {
+  const lower = (email || "").toLowerCase();
+  if (!lower) return false;
+  return !!readJsonStorage(LS_ALLOWED_EMAILS, {})[lower];
+}
+
+function shouldQueueOfflineMutation(error) {
+  if (!isBrowserOnline()) return true;
+  const code = String(error && error.code || "").toLowerCase();
+  const message = String(error && error.message || "").toLowerCase();
+  if (["unavailable", "deadline-exceeded", "aborted", "cancelled", "unknown", "internal"].includes(code)) return true;
+  return /network|offline|could not reach|backend|transport|timeout|failed to fetch|firebase.*unavailable/.test(message);
+}
+
+function offlineMutationId(kind, scope) {
+  return `${kind}:${scope}`;
+}
+
+function readOfflineQueue() {
+  return readJsonStorage(LS_OFFLINE_QUEUE, []);
+}
+
+function writeOfflineQueue(queue) {
+  writeJsonStorage(LS_OFFLINE_QUEUE, (queue || []).slice(-OFFLINE_QUEUE_LIMIT));
+  try { window.dispatchEvent(new CustomEvent("offlineQueueChanged")); } catch {}
+}
+
+function enqueueOfflineMutation(kind, scope, payload) {
+  const id = offlineMutationId(kind, scope);
+  const queue = readOfflineQueue();
+  const existing = queue.find(item => item.id === id);
+  const item = {
+    id,
+    kind,
+    scope,
+    payload: payload || {},
+    uid: payload?.uid || (window.auth.currentUser && window.auth.currentUser.uid) || "",
+    centerId: getCenterId(),
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    tries: existing?.tries || 0
+  };
+  writeOfflineQueue([...queue.filter(entry => entry.id !== id), item]);
+  return item;
+}
+
+function removeOfflineMutation(kind, scope) {
+  const id = offlineMutationId(kind, scope);
+  writeOfflineQueue(readOfflineQueue().filter(item => item.id !== id));
+}
+
+function replaceOfflineQueueItem(item) {
+  const queue = readOfflineQueue().filter(entry => entry.id !== item.id);
+  writeOfflineQueue([...queue, item]);
+}
+
+function pendingOfflineMutationCount(uid) {
+  return readOfflineQueue().filter(item => !uid || !item.uid || item.uid === uid).length;
+}
+
+async function syncOfflineQueueForUser(user) {
+  if (!user || !user.uid || !isBrowserOnline()) return { synced: 0, pending: pendingOfflineMutationCount(user?.uid) };
+  if (window.__offlineQueueSyncing) return { synced: 0, pending: pendingOfflineMutationCount(user.uid) };
+  window.__offlineQueueSyncing = true;
+  let synced = 0;
+  try {
+    const queue = readOfflineQueue();
+    for (const item of queue) {
+      if (item.uid && item.uid !== user.uid) continue;
+      try {
+        await commitOfflineMutation(item);
+        writeOfflineQueue(readOfflineQueue().filter(entry => entry.id !== item.id));
+        synced += 1;
+      } catch(e) {
+        if (shouldQueueOfflineMutation(e)) {
+          replaceOfflineQueueItem({ ...item, tries: (item.tries || 0) + 1, lastError: String(e.message || e), lastTriedAt: new Date().toISOString() });
+          break;
+        }
+        console.warn("Offline mutation sync failed:", item.kind, e);
+        replaceOfflineQueueItem({ ...item, tries: (item.tries || 0) + 1, lastError: String(e.message || e), lastTriedAt: new Date().toISOString() });
+      }
+    }
+    return { synced, pending: pendingOfflineMutationCount(user.uid) };
+  } finally {
+    window.__offlineQueueSyncing = false;
+  }
+}
+
+async function commitOfflineMutation(item) {
+  const p = item.payload || {};
+  if (item.kind === "classes") return withFirestoreTimeout(commitClassesSnapshot(p.uid, p.classes || []), "Sync classes");
+  if (item.kind === "documents") return withFirestoreTimeout(commitDocumentsSnapshot(p.uid, p.documents || []), "Sync documents");
+  if (item.kind === "paid") return withFirestoreTimeout(commitPaidSnapshot(p.uid, p.classId, p.year, p.month, p.map || {}), "Sync paid");
+  if (item.kind === "profile") return withFirestoreTimeout(commitProfileSnapshot(p.uid, p.profile || DEFAULT_PROFILE), "Sync profile");
+  if (item.kind === "timetable") return withFirestoreTimeout(commitTimetableSnapshot(p.uid, p.entries || []), "Sync timetable");
+  if (item.kind === "attendanceState") return withFirestoreTimeout(commitAttendanceStateSnapshot(p.state), "Sync attendance state");
+  if (item.kind === "attendanceLog") return withFirestoreTimeout(commitAttendanceLogSnapshot(p.logId, p.log), "Sync attendance log");
+  if (item.kind === "trashSet") return withFirestoreTimeout(trashCol().doc(p.item.id).set(p.item), "Sync trash item");
+  if (item.kind === "trashDelete") return withFirestoreTimeout(trashCol().doc(p.id).delete(), "Sync trash delete");
+  if (item.kind === "registrationSet") return withFirestoreTimeout(registrationsCol().doc(p.id).set(p.data || {}, { merge: true }), "Sync registration");
+  if (item.kind === "registrationDelete") return withFirestoreTimeout(registrationsCol().doc(p.id).delete(), "Sync registration delete");
+  throw new Error(`Unknown offline mutation: ${item.kind}`);
+}
+
+function loadAttendanceStatesLocal() {
+  return readJsonStorage(LS_ATTENDANCE_STATES, []);
+}
+
+function saveAttendanceStatesLocal(states) {
+  writeJsonStorage(LS_ATTENDANCE_STATES, states || []);
+}
+
+function upsertAttendanceStateLocal(state) {
+  const sessionKey = state.sessionKey || attendanceStateId(state.classId, state.sessionId);
+  const nextState = { ...(state || {}), sessionKey, updatedAt: state.updatedAt || new Date().toISOString() };
+  saveAttendanceStatesLocal([nextState, ...loadAttendanceStatesLocal().filter(item => (item.sessionKey || item.id) !== sessionKey)]);
+}
+
+function timetableStorageKey(uid) {
+  return `${LS_TIMETABLE_PREFIX}${uid || "default"}_${getCenterId()}`;
+}
+
+function loadTimetableLocal(uid) {
+  return readJsonStorage(timetableStorageKey(uid), []);
+}
+
+function saveTimetableLocal(uid, entries) {
+  writeJsonStorage(timetableStorageKey(uid), entries || []);
+}
+
+function loadTrashLocal() {
+  return readJsonStorage(LS_TRASH, []);
+}
+
+function saveTrashLocal(items) {
+  writeJsonStorage(LS_TRASH, sortTrashItemsDesc(items || []));
+}
+
+function upsertTrashLocal(item) {
+  if (!item || !item.id) return;
+  saveTrashLocal([item, ...loadTrashLocal().filter(existing => existing.id !== item.id)]);
+}
+
+function deleteTrashLocal(id) {
+  saveTrashLocal(loadTrashLocal().filter(item => item.id !== id));
+}
+
+function loadRegistrationsLocal() {
+  return readJsonStorage(LS_REGISTRATIONS, []);
+}
+
+function saveRegistrationsLocal(items) {
+  writeJsonStorage(LS_REGISTRATIONS, sortRegistrationsDesc(items || []));
+}
+
+function attendanceLogCacheKey(sessionKey) {
+  return `${LS_ATTENDANCE_LOGS_PREFIX}${sessionKey || "all"}`;
+}
+
+function loadAttendanceLogsLocal(sessionKey) {
+  return readJsonStorage(attendanceLogCacheKey(sessionKey), []);
+}
+
+function saveAttendanceLogsLocal(sessionKey, logs) {
+  writeJsonStorage(attendanceLogCacheKey(sessionKey), sortAttendanceLogsDesc(logs || []).slice(0, 200));
+}
+
+function upsertAttendanceLogLocal(log) {
+  const sessionKey = log?.sessionKey;
+  if (!sessionKey) return;
+  const logId = log.id || `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const nextLog = { ...log, id: logId, at: log.at || new Date().toISOString() };
+  saveAttendanceLogsLocal(sessionKey, [nextLog, ...loadAttendanceLogsLocal(sessionKey).filter(item => item.id !== logId)]);
+}
+
+function activeSessionRef(uid) {
+  return window.db.collection("activeSessions").doc(uid);
+}
+
+function readStoredLoginSession() {
+  try { return JSON.parse(localStorage.getItem(LS_LOGIN_SESSION)) || null; } catch { return null; }
+}
+
+function canUseStoredLoginSession(user) {
+  const stored = readStoredLoginSession();
+  return !!(user && stored && stored.uid === user.uid && stored.deviceId === getLoginDeviceId());
+}
+
+function storeLoginSession(session) {
+  try { localStorage.setItem(LS_LOGIN_SESSION, JSON.stringify(session)); } catch {}
+}
+
+function clearStoredLoginSession() {
+  try { localStorage.removeItem(LS_LOGIN_SESSION); } catch {}
+}
+
+function isActiveSessionStale(session) {
+  const lastSeen = Date.parse(session?.lastSeenAt || session?.startedAt || "");
+  return !Number.isFinite(lastSeen) || (Date.now() - lastSeen > ACTIVE_SESSION_STALE_MS);
+}
+
+async function claimExclusiveLoginSession(user, options = {}) {
+  if (!user || !user.uid) throw new Error("MISSING_USER");
+  const deviceId = getLoginDeviceId();
+  const ref = activeSessionRef(user.uid);
+  const current = await withFirestoreTimeout(ref.get(), "Check active session", 5000);
+  if (!options.force && current.exists) {
+    const active = current.data() || {};
+    if (active.deviceId && active.deviceId !== deviceId && !isActiveSessionStale(active)) {
+      const error = new Error("SESSION_ACTIVE_ON_OTHER_DEVICE");
+      error.code = "SESSION_ACTIVE_ON_OTHER_DEVICE";
+      throw error;
+    }
+  }
+
+  const now = new Date().toISOString();
+  const session = {
+    uid: user.uid,
+    email: user.email || "",
+    deviceId,
+    sessionId: makeClientId(),
+    userAgent: (navigator.userAgent || "").slice(0, 180),
+    startedAt: now,
+    lastSeenAt: now
+  };
+  await withFirestoreTimeout(ref.set(session), "Save active session", 5000);
+  storeLoginSession(session);
+  return session;
+}
+
+function subscribeExclusiveLoginSession(user, onKicked, onError) {
+  if (!user || !user.uid) return () => {};
+  const deviceId = getLoginDeviceId();
+  return activeSessionRef(user.uid).onSnapshot(doc => {
+    if (!doc.exists) return;
+    const active = doc.data() || {};
+    if (active.deviceId && active.deviceId !== deviceId) onKicked(active);
+  }, error => {
+    if (onError) onError(error);
+  });
+}
+
+async function touchExclusiveLoginSession(user) {
+  if (!user || !user.uid) return;
+  const stored = readStoredLoginSession();
+  const deviceId = getLoginDeviceId();
+  if (!stored || stored.uid !== user.uid || stored.deviceId !== deviceId) return;
+  const doc = await withFirestoreTimeout(activeSessionRef(user.uid).get(), "Touch active session", 5000);
+  if (!doc.exists) return;
+  const active = doc.data() || {};
+  if (active.deviceId !== deviceId) return;
+  await withFirestoreTimeout(activeSessionRef(user.uid).update({ lastSeenAt: new Date().toISOString() }), "Touch active session", 5000);
+}
+
+async function releaseExclusiveLoginSession(user) {
+  const stored = readStoredLoginSession();
+  const uid = (user && user.uid) || (stored && stored.uid);
+  if (!uid) return;
+  const deviceId = getLoginDeviceId();
+  try {
+    const ref = activeSessionRef(uid);
+    const doc = await withFirestoreTimeout(ref.get(), "Release active session", 5000);
+    if (doc.exists && (doc.data() || {}).deviceId === deviceId) await withFirestoreTimeout(ref.delete(), "Release active session", 5000);
+  } finally {
+    clearStoredLoginSession();
+  }
+}
+
 function loadProfile() { try { return { ...DEFAULT_PROFILE, ...JSON.parse(localStorage.getItem(LS_PROFILE)) }; } catch { return DEFAULT_PROFILE; } }
 function saveProfile(p) { try { localStorage.setItem(LS_PROFILE, JSON.stringify(p)); } catch {} }
 function hasProfileData(profile) {
@@ -176,8 +670,9 @@ function saveDocuments(docs) {
 
 async function loadDocumentsFromDB(uid) {
   try {
-    const snap = await userCol(uid, "documents").orderBy("order").get();
+    const snap = await withFirestoreTimeout(userCol(uid, "documents").orderBy("order").get(), "Load documents");
     if (snap.empty) {
+      if ((snap.metadata && snap.metadata.fromCache) || !isBrowserOnline()) return loadDocuments();
       const localDocs = loadDocuments();
       if (uid && isOwnerEmail(window.auth.currentUser && window.auth.currentUser.email) && localDocs.length > 0) {
         await saveDocumentsToDB(uid, localDocs);
@@ -190,11 +685,30 @@ async function loadDocumentsFromDB(uid) {
     return docs;
   } catch(e) {
     console.warn("Documents read failed:", e);
-    return [];
+    return loadDocuments();
   }
 }
 
 async function saveDocumentsToDB(uid, docs) {
+  const list = docs || [];
+  saveDocuments(list);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("documents", `${uid}:${getCenterId()}`, { uid, documents: list });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitDocumentsSnapshot(uid, list), "Save documents");
+    removeOfflineMutation("documents", `${uid}:${getCenterId()}`);
+    return { offline: false };
+  } catch(e) {
+    console.warn("Documents save failed:", e);
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("documents", `${uid}:${getCenterId()}`, { uid, documents: list });
+      return { offline: true };
+    }
+    throw e;
+  }
+
   try {
     const col = userCol(uid, "documents");
     const existing = await col.get();
@@ -239,10 +753,12 @@ function subscribeRegistrations(onData, onError) {
   return registrationsCol().onSnapshot(
     snap => {
       const list = snap.docs.map(d => cleanRegistrationDoc(d.id, d.data()));
+      saveRegistrationsLocal(list);
       onData(sortRegistrationsDesc(list));
     },
     err => {
       console.warn("Registrations listen failed:", err);
+      onData(loadRegistrationsLocal());
       if (onError) onError(err);
     }
   );
@@ -250,15 +766,44 @@ function subscribeRegistrations(onData, onError) {
 
 async function updateRegistrationStatus(id, patch) {
   if (!id) throw new Error("Missing registration id");
-  await registrationsCol().doc(id).set({
+  const data = {
     ...(patch || {}),
     updatedAt: new Date().toISOString()
-  }, { merge: true });
+  };
+  saveRegistrationsLocal(loadRegistrationsLocal().map(item => item.id === id ? { ...item, ...data } : item));
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("registrationSet", `${getCenterId()}:${id}`, { id, data });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(registrationsCol().doc(id).set(data, { merge: true }), "Save registration");
+    removeOfflineMutation("registrationSet", `${getCenterId()}:${id}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("registrationSet", `${getCenterId()}:${id}`, { id, data });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 async function deleteRegistrationFromDB(id) {
   if (!id) throw new Error("Missing registration id");
-  await registrationsCol().doc(id).delete();
+  saveRegistrationsLocal(loadRegistrationsLocal().filter(item => item.id !== id));
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("registrationDelete", `${getCenterId()}:${id}`, { id });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(registrationsCol().doc(id).delete(), "Delete registration");
+    removeOfflineMutation("registrationDelete", `${getCenterId()}:${id}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("registrationDelete", `${getCenterId()}:${id}`, { id });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 function trashCol() {
@@ -271,7 +816,21 @@ function sortTrashItemsDesc(list) {
 
 async function addTrashItem(item) {
   if (!item || !item.id) throw new Error("Missing trash item");
-  await trashCol().doc(item.id).set(item);
+  upsertTrashLocal(item);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("trashSet", `${getCenterId()}:${item.id}`, { uid: item.deletedByUid || "", item });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(trashCol().doc(item.id).set(item), "Save trash item");
+    removeOfflineMutation("trashSet", `${getCenterId()}:${item.id}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("trashSet", `${getCenterId()}:${item.id}`, { uid: item.deletedByUid || "", item });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 async function moveRegistrationToTrash(registration, user) {
@@ -283,18 +842,41 @@ async function moveRegistrationToTrash(registration, user) {
     user,
     { sourceId: registration.id }
   );
+  upsertTrashLocal(trashItem);
+  saveRegistrationsLocal(loadRegistrationsLocal().filter(item => item.id !== registration.id));
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("trashSet", `${getCenterId()}:${trashItem.id}`, { uid: user?.uid || "", item: trashItem });
+    enqueueOfflineMutation("registrationDelete", `${getCenterId()}:${registration.id}`, { id: registration.id });
+    return trashItem;
+  }
   const batch = window.db.batch();
   batch.set(trashCol().doc(trashItem.id), trashItem);
   batch.delete(registrationsCol().doc(registration.id));
-  await batch.commit();
+  try {
+    await withFirestoreTimeout(batch.commit(), "Move registration to trash");
+    removeOfflineMutation("trashSet", `${getCenterId()}:${trashItem.id}`);
+    removeOfflineMutation("registrationDelete", `${getCenterId()}:${registration.id}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("trashSet", `${getCenterId()}:${trashItem.id}`, { uid: user?.uid || "", item: trashItem });
+      enqueueOfflineMutation("registrationDelete", `${getCenterId()}:${registration.id}`, { id: registration.id });
+      return trashItem;
+    }
+    throw e;
+  }
   return trashItem;
 }
 
 function subscribeTrashItems(onData, onError) {
   return trashCol().orderBy("deletedAt", "desc").onSnapshot(
-    snap => onData(sortTrashItemsDesc(snap.docs.map(d => ({ id: d.id, ...d.data() })))),
+    snap => {
+      const items = sortTrashItemsDesc(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      saveTrashLocal(items);
+      onData(items);
+    },
     err => {
       console.warn("Trash listen failed:", err);
+      onData(loadTrashLocal());
       if (onError) onError(err);
     }
   );
@@ -302,15 +884,44 @@ function subscribeTrashItems(onData, onError) {
 
 async function deleteTrashItem(id) {
   if (!id) throw new Error("Missing trash id");
-  await trashCol().doc(id).delete();
+  deleteTrashLocal(id);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("trashDelete", `${getCenterId()}:${id}`, { id });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(trashCol().doc(id).delete(), "Delete trash item");
+    removeOfflineMutation("trashDelete", `${getCenterId()}:${id}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("trashDelete", `${getCenterId()}:${id}`, { id });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 async function restoreRegistrationFromTrash(registration) {
   if (!registration || !registration.id) throw new Error("Missing registration data");
-  await registrationsCol().doc(registration.id).set({
+  const data = {
     ...registration,
     restoredAt: new Date().toISOString()
-  }, { merge: true });
+  };
+  saveRegistrationsLocal([data, ...loadRegistrationsLocal().filter(item => item.id !== registration.id)]);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("registrationSet", `${getCenterId()}:${registration.id}`, { id: registration.id, data });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(registrationsCol().doc(registration.id).set(data, { merge: true }), "Restore registration");
+    removeOfflineMutation("registrationSet", `${getCenterId()}:${registration.id}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("registrationSet", `${getCenterId()}:${registration.id}`, { id: registration.id, data });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 function attendanceLogsCol() {
@@ -322,10 +933,27 @@ function sortAttendanceLogsDesc(list) {
 }
 
 async function addAttendanceLog(log) {
-  await attendanceLogsCol().add({
+  const logId = (log && log.id) || `log_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const nextLog = {
+    id: logId,
     ...(log || {}),
     at: (log && log.at) || new Date().toISOString()
-  });
+  };
+  upsertAttendanceLogLocal(nextLog);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("attendanceLog", `${getCenterId()}:${logId}`, { uid: log?.actorUid || "", logId, log: nextLog });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitAttendanceLogSnapshot(logId, nextLog), "Save attendance log");
+    removeOfflineMutation("attendanceLog", `${getCenterId()}:${logId}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("attendanceLog", `${getCenterId()}:${logId}`, { uid: log?.actorUid || "", logId, log: nextLog });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 function subscribeAttendanceLogs(classId, sessionId, onData, onError) {
@@ -337,10 +965,12 @@ function subscribeAttendanceLogs(classId, sessionId, onData, onError) {
     .onSnapshot(
       snap => {
         const logs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        saveAttendanceLogsLocal(sessionKey, logs);
         onData(sortAttendanceLogsDesc(logs));
       },
       err => {
         console.warn("Attendance logs listen failed:", err);
+        onData(loadAttendanceLogsLocal(sessionKey));
         if (onError) onError(err);
       }
     );
@@ -356,11 +986,14 @@ function attendanceStateId(classId, sessionId) {
 
 async function loadAttendanceStatesFromDB() {
   try {
-    const snap = await attendanceStatesCol().get();
-    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const snap = await withFirestoreTimeout(attendanceStatesCol().get(), "Load attendance states");
+    if (snap.empty && ((snap.metadata && snap.metadata.fromCache) || !isBrowserOnline())) return loadAttendanceStatesLocal();
+    const states = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    saveAttendanceStatesLocal(states);
+    return states;
   } catch(e) {
     console.warn("Attendance states read failed:", e);
-    return [];
+    return loadAttendanceStatesLocal();
   }
 }
 
@@ -396,11 +1029,26 @@ function applyAttendanceStatesToClasses(classes = [], states = []) {
 async function saveAttendanceStateToDB(state) {
   if (!state || !state.classId || !state.sessionId) throw new Error("Missing attendance state id");
   const sessionKey = attendanceStateId(state.classId, state.sessionId);
-  await attendanceStatesCol().doc(sessionKey).set({
+  const nextState = {
     ...(state || {}),
     sessionKey,
     updatedAt: new Date().toISOString()
-  }, { merge: true });
+  };
+  upsertAttendanceStateLocal(nextState);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("attendanceState", `${getCenterId()}:${sessionKey}`, { uid: state.actorUid || "", state: nextState });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitAttendanceStateSnapshot(nextState), "Save attendance state");
+    removeOfflineMutation("attendanceState", `${getCenterId()}:${sessionKey}`);
+  } catch(e) {
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("attendanceState", `${getCenterId()}:${sessionKey}`, { uid: state.actorUid || "", state: nextState });
+      return { offline: true };
+    }
+    throw e;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -484,12 +1132,18 @@ async function removeAllowedEmail(email, uid) {
 async function isEmailAllowed(email) {
   if (!email) return false;
   const lower = email.toLowerCase();
-  if (isOwnerEmail(lower)) return true;
+  if (isOwnerEmail(lower)) {
+    cacheAllowedEmail(lower);
+    return true;
+  }
   try {
     const id = emailDocId(lower);
-    const doc = await window.db.collection("allowedEmails").doc(id).get();
+    const doc = await withFirestoreTimeout(window.db.collection("allowedEmails").doc(id).get(), "Check allowed email", 5000);
+    if (doc.exists) cacheAllowedEmail(lower);
     return doc.exists;
-  } catch(e) { return false; }
+  } catch(e) {
+    return isCachedEmailAllowed(lower);
+  }
 }
 
 // ─── CREATE / DELETE USER (Admin) ───
@@ -649,8 +1303,13 @@ async function addUserAccount(email, addedBy, uid, managedPassword) {
 // ─── TIMETABLE ───
 async function loadTimetableFromDB(uid) {
   try {
-    const doc = await userCol(uid, "settings").doc("timetable").get();
-    if (doc.exists) return doc.data().entries || [];
+    const doc = await withFirestoreTimeout(userCol(uid, "settings").doc("timetable").get(), "Load timetable");
+    if (doc.exists) {
+      const entries = doc.data().entries || [];
+      saveTimetableLocal(uid, entries);
+      return entries;
+    }
+    if ((doc.metadata && doc.metadata.fromCache) || !isBrowserOnline()) return loadTimetableLocal(uid);
     if (uid && isOwnerEmail(window.auth.currentUser && window.auth.currentUser.email)) {
       const legacyDoc = await legacyUserCol(uid, "settings").doc("timetable").get();
       if (legacyDoc.exists) {
@@ -660,10 +1319,29 @@ async function loadTimetableFromDB(uid) {
       }
     }
     return [];
-  } catch(e) { return []; }
+  } catch(e) { return loadTimetableLocal(uid); }
 }
 
 async function saveTimetableToDB(uid, entries) {
+  const list = entries || [];
+  saveTimetableLocal(uid, list);
+  if (!isBrowserOnline()) {
+    enqueueOfflineMutation("timetable", `${uid}:${getCenterId()}`, { uid, entries: list });
+    return { offline: true };
+  }
+  try {
+    await withFirestoreTimeout(commitTimetableSnapshot(uid, list), "Save timetable");
+    removeOfflineMutation("timetable", `${uid}:${getCenterId()}`);
+    return { offline: false };
+  } catch(e) {
+    console.warn("Timetable save failed:", e);
+    if (shouldQueueOfflineMutation(e)) {
+      enqueueOfflineMutation("timetable", `${uid}:${getCenterId()}`, { uid, entries: list });
+      return { offline: true };
+    }
+    throw e;
+  }
+
   try {
     await userCol(uid, "settings").doc("timetable").set({ entries });
   } catch(e) {

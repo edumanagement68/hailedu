@@ -1,7 +1,7 @@
 // ─────────────────────────────────────────────────────────────────
 // LOGIN PAGE — Chỉ đăng nhập, không đăng ký
 // ─────────────────────────────────────────────────────────────────
-function LoginPage({ accessDenied }) {
+function LoginPage({ accessDenied, loginNotice }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -11,10 +11,12 @@ function LoginPage({ accessDenied }) {
   const handleLogin = async () => {
     if (!email || !password) { setError("Vui lòng nhập đầy đủ thông tin"); return; }
     setLoading(true); setError("");
+    markExclusiveLoginAttempt();
     try {
       await window.auth.signInWithEmailAndPassword(email, password);
       // Auth state + whitelist check handled in App
     } catch(e) {
+      clearExclusiveLoginAttempt();
       const msgs = {
         "auth/user-not-found": "Tài khoản không tồn tại",
         "auth/wrong-password": "Mật khẩu không đúng",
@@ -41,6 +43,12 @@ function LoginPage({ accessDenied }) {
         {accessDenied && (
           <div style={{color:"#ef4444",fontSize:13,marginBottom:16,padding:"10px 14px",background:"#fef2f2",borderRadius:8,border:"1px solid #fecaca",textAlign:"center"}}>
             🚫 Tài khoản này chưa được cấp quyền truy cập.<br/>Vui lòng liên hệ quản trị viên.
+          </div>
+        )}
+
+        {loginNotice && (
+          <div style={{color:"#b45309",fontSize:13,marginBottom:16,padding:"10px 14px",background:"#fffbeb",borderRadius:8,border:"1px solid #fde68a",textAlign:"center"}}>
+            {loginNotice}
           </div>
         )}
 

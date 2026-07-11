@@ -14,8 +14,6 @@
     <!-- ZIP & FileSaver -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
-    <!-- SheetJS (XLSX) -->
-    <script src="https://cdn.sheetjs.com/xlsx-0.20.0/package/dist/xlsx.full.min.js"></script>
     <!-- Firebase -->
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
@@ -29,6 +27,11 @@
       window.FIREBASE_API_KEY = window.FIREBASE_CONFIG.apiKey;
       window.db   = firebase.firestore();
       window.auth = firebase.auth();
+      if (window.db.enablePersistence) {
+        window.db.enablePersistence({ synchronizeTabs: true }).catch(function(err) {
+          console.warn("Firestore offline persistence disabled:", err);
+        });
+      }
     </script>
     <!-- Styles -->
     <link rel="stylesheet" href="style.css?v=2026071128">
@@ -160,7 +163,7 @@
 
     <!-- App Modules (thứ tự quan trọng: dependencies trước) -->
     <script type="text/babel" src="js/utils.js?v=2026071119"></script>
-    <script type="text/babel" src="js/firebase.js?v=2026071133"></script>
+    <script type="text/babel" src="js/firebase.js?v=2026071141"></script>
     <script type="text/babel" src="js/components.js?v=1773843430"></script>
     <script type="text/babel" src="js/TimePicker.js?v=1773843430"></script>
     <script type="text/babel" src="js/receipt.js?v=1773843430"></script>
@@ -174,11 +177,10 @@
     <script type="text/babel" src="js/pages/RegistrationsPage.js?v=2026071131"></script>
     <script type="text/babel" src="js/pages/BirthdayPage.js?v=2026071005"></script>
     <script type="text/babel" src="js/pages/TimetablePage.js?v=2026071119"></script>
-    <script type="text/babel" src="js/pages/DataPage.js?v=2026071122"></script>
     <script type="text/babel" src="js/pages/TrashPage.js?v=2026071129"></script>
     <script type="text/babel" src="js/pages/ProfilePage.js?v=2026071016"></script>
-    <script type="text/babel" src="js/pages/LoginPage.js?v=2026071132"></script>
+    <script type="text/babel" src="js/pages/LoginPage.js?v=2026071140"></script>
     <script type="text/babel" src="js/pages/AdminPage.js?v=2026071134"></script>
-    <script type="text/babel" src="js/App.js?v=2026071131"></script>
+    <script type="text/babel" src="js/App.js?v=2026071142"></script>
 </body>
 </html>
