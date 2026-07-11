@@ -1,0 +1,164 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner() {
+      return signedIn() && request.auth.token.email == "hailienedu@gmail.com";
+    }
+
+    function isTeacher() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/allowedUids/$(request.auth.uid));
+    }
+
+    function canUseApp() {
+      return isOwner() || isTeacher();
+    }
+
+    function isValidAttendanceLogCreate() {
+      return canUseApp() &&
+      request.resource.data.keys().hasOnly([
+        "classId",
+        "className",
+        "sessionId",
+        "sessionKey",
+        "sessionDate",
+        "studentId",
+        "studentName",
+        "from",
+        "to",
+        "actorUid",
+        "actorEmail",
+        "actorName",
+        "at"
+      ]) &&
+      request.resource.data.keys().hasAll([
+        "classId",
+        "sessionId",
+        "sessionKey",
+        "studentId",
+        "from",
+        "to",
+        "actorUid",
+        "actorEmail",
+        "at"
+      ]) &&
+      request.resource.data.actorUid == request.auth.uid &&
+      request.resource.data.actorEmail == request.auth.token.email;
+    }
+
+    function isValidAttendanceStateWrite(stateId) {
+      return canUseApp() &&
+      request.resource.data.keys().hasOnly([
+        "classId",
+        "className",
+        "sessionId",
+        "sessionKey",
+        "sessionDate",
+        "attendance",
+        "attendanceKem",
+        "attendanceLastUpdatedAt",
+        "attendanceLastUpdatedBy",
+        "attendanceLastUpdatedByEmail",
+        "attendanceLastUpdatedStudentId",
+        "attendanceLastUpdatedStudentName",
+        "attendanceLastChangeFrom",
+        "attendanceLastChangeTo",
+        "attendanceAudit",
+        "actorUid",
+        "actorEmail",
+        "actorName",
+        "updatedAt"
+      ]) &&
+      request.resource.data.keys().hasAll([
+        "classId",
+        "sessionId",
+        "sessionKey",
+        "attendance",
+        "attendanceKem",
+        "actorUid",
+        "actorEmail",
+        "updatedAt"
+      ]) &&
+      request.resource.data.sessionKey == stateId &&
+      request.resource.data.attendance is list &&
+      request.resource.data.attendanceKem is list &&
+      request.resource.data.actorUid == request.auth.uid &&
+      request.resource.data.actorEmail == request.auth.token.email;
+    }
+
+    match /allowedEmails/{emailId} {
+      allow get: if isOwner() || (
+        signedIn() &&
+        resource.data.email == request.auth.token.email
+      );
+      allow list, create, update, delete: if isOwner();
+    }
+
+    match /allowedUids/{uid} {
+      allow get: if isOwner() || (signedIn() && request.auth.uid == uid);
+      allow list, create, update, delete: if isOwner();
+    }
+
+    match /accountSecrets/{emailId} {
+      allow read, write: if isOwner();
+    }
+
+    match /centers/{centerId}/classes/{classId} {
+      allow read: if canUseApp();
+      allow create, delete: if isOwner();
+      allow update: if isOwner();
+    }
+
+    match /centers/{centerId}/paid/{paidId} {
+      allow read, write: if isOwner();
+    }
+
+    match /centers/{centerId}/documents/{documentId} {
+      allow read: if canUseApp();
+      allow create, update, delete: if isOwner();
+    }
+
+    match /centers/{centerId}/registrations/{registrationId} {
+      allow read, update, delete: if isOwner();
+      allow create: if isOwner();
+    }
+
+    match /centers/{centerId}/attendanceLogs/{logId} {
+      allow read: if isOwner();
+      allow create: if isValidAttendanceLogCreate();
+      allow update, delete: if false;
+    }
+
+    match /centers/{centerId}/attendanceStates/{stateId} {
+      allow read: if canUseApp();
+      allow create, update: if isValidAttendanceStateWrite(stateId);
+      allow delete: if isOwner();
+    }
+
+    match /centers/{centerId}/trash/{trashId} {
+      allow read, create, update, delete: if isOwner();
+    }
+
+    match /centers/{centerId}/settings/{settingId} {
+      allow read: if isOwner() || (settingId == "timetable" && canUseApp());
+      allow write: if isOwner();
+    }
+
+    match /centers/{centerId}/{document=**} {
+      allow read, write: if isOwner();
+    }
+
+    match /users/{userId}/{document=**} {
+      allow read, write: if isOwner();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
